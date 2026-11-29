@@ -1,5 +1,10 @@
 Pint's Dungeon Journal - Changelog
 
+v1.1.15
+- WoW Forever: Hall of Thanes (the High Seat, Ironforge) and Alcaz Prison (Alcaz Island, Dustwallow Marsh) get their
+  icons on the map. On a continent map, the entrances the game itself knows for each zone show too. Blackmaw Hold,
+  Shaper's Terrace and Krol'dok Stronghold get theirs once you've walked into them - nobody has published where yet.
+
 v1.1.14
 - Hunters can use thrown weapons after all (a hunter trained Thrown in game): they're suggested and counted as
   usable for hunters again, as before the last version.

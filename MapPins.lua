@@ -39,6 +39,8 @@ local ENTRANCES = {
 	{ 1416, 19.0, 64.0, { "City of Dalaran" }, true },
 	{ 1437, 38.0, 50.5, { "Excavation Site: Wetlands" }, true },
 	{ 1434, 21.4, 27.9, { "The Drowned City" }, true },        -- (underwater past the Vile Reef, by a large tablet)
+	{ 1455, 43.0, 51.0, { "Hall of Thanes" }, true },           -- (at the High Seat - WoW Forever Atlas)
+	{ 1445, 75.0, 17.0, { "Alcaz Prison" }, true },             -- (the keep on the north side of Alcaz Island, its basement)
 }
 
 local function DB() local d = NS.DB and NS.DB(); return d end
@@ -61,18 +63,28 @@ local function All()
 	return out
 end
 
--- the game's own entrances for a map (WoW Forever), for dungeons the journal knows that have no spot yet
+-- the game's own entrances for a map (WoW Forever), for dungeons that have no spot yet - on a continent, each of its
+-- zones is asked too (the game keeps most entrances on the zone maps)
 local function GameEntrances(mapID, have)
 	local out = {}
 	if not (C_EncounterJournal and C_EncounterJournal.GetDungeonEntrancesForMap) then return out end
-	local ok, list = pcall(C_EncounterJournal.GetDungeonEntrancesForMap, mapID)
-	if not ok or type(list) ~= "table" then return out end
-	for _, e in ipairs(list) do
-		local name, pos = e.name, e.position
-		if type(name) == "string" and pos and not have[name] then
-			local x, y = pos:GetXY()
-			out[#out + 1] = { mapID, x * 100, y * 100, { name } }
+	local function Ask(m)
+		local ok, list = pcall(C_EncounterJournal.GetDungeonEntrancesForMap, m)
+		if not ok or type(list) ~= "table" then return end
+		for _, e in ipairs(list) do
+			local name, pos = e.name, e.position
+			if type(name) == "string" and pos and not have[name] then
+				local x, y = pos:GetXY()
+				out[#out + 1] = { m, x * 100, y * 100, { name } }
+				have[name] = true
+			end
 		end
+	end
+	Ask(mapID)
+	local info = C_Map.GetMapInfo and C_Map.GetMapInfo(mapID)
+	if info and (info.mapType or 3) <= 2 and C_Map.GetMapChildrenInfo then
+		local ok, kids = pcall(C_Map.GetMapChildrenInfo, mapID, Enum and Enum.UIMapType and Enum.UIMapType.Zone, true)
+		if ok and type(kids) == "table" then for _, k in ipairs(kids) do if k.mapID then Ask(k.mapID) end end end
 	end
 	return out
 end
