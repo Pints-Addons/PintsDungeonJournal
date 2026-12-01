@@ -178,6 +178,15 @@ local function OnLootOpened()
   if not mapID then return end
   local known = BYMAP[mapID] ~= nil
   local m
+  -- (WoW Forever: no combat log, so a dead boss you're looting is known by your target)
+  local tName
+  -- (the corpse you clicked is under your mouse, or your target)
+  for _, u in ipairs({ "mouseover", "target" }) do
+    if not tName and UnitExists(u) then
+      local dead, n = UnitIsDead(u), UnitName(u)
+      if not (type(issecretvalue) == "function" and (issecretvalue(dead) or issecretvalue(n))) and dead then tName = n end
+    end
+  end
   for slot = 1, (GetNumLootItems() or 0) do
     local link = GetLootSlotLink(slot)
     local id = link and tonumber(link:match("item:(%d+)"))
@@ -185,7 +194,7 @@ local function OnLootOpened()
       local src = { GetLootSourceInfo(slot) }
       for k = 1, #src, 2 do
         local guid = src[k]
-        local name = guid and deadNames[guid]
+        local name = guid and (deadNames[guid] or tName)
         if name and not guid:find("^Player") then
           name = ALIAS[name] or name
           m = m or Drops(mapID)
@@ -199,7 +208,11 @@ local function OnLootOpened()
             if not boss then boss = { kills = 0, items = {} }; m.bosses[name] = boss end
             local seen = openedCorpse[guid]
             if not seen then seen = {}; openedCorpse[guid] = seen; boss.kills = boss.kills + 1 end
-            if not seen[id] then seen[id] = true; boss.items[id] = (boss.items[id] or 0) + 1 end
+            if not seen[id] then
+              seen[id] = true; boss.items[id] = (boss.items[id] or 0) + 1
+              -- this run's boss loot: what each boss dropped (green or better), whoever ended up with it
+              if NS.NoteBossLoot and LinkQuality(link) >= 2 then NS.NoteBossLoot(name, link) end
+            end
           end
         end
       end
@@ -284,8 +297,27 @@ local function Sync(run)
   local rec = run.rec and j.runs[run.rec]
   if not rec or rec.id ~= run.id then return end
   rec.bosses, rec.loot = Copy(run.bosses), Copy(run.loot)
+  rec.rolls = run.rolls
+  rec.bossLoot = run.bossLoot
 end
 
+function NS.NoteBossLoot(boss, link)
+  local run = Cur(); if not run then return end
+  run.bossLoot = run.bossLoot or {}
+  run.bossLoot[#run.bossLoot + 1] = { boss, link }
+  Sync(run)
+  if NS.JournalRefresh then NS.JournalRefresh() end
+end
+-- the run you're on, as a chronicle page (written or not): its company, bosses, loot, boss loot and rolls so far
+function NS.LiveRec()
+  local j = J(); local run = j and Cur()
+  if not run or not run.dun or not DUN[run.dun] then return nil end
+  local rec = run.rec and j.runs[run.rec]
+  if rec and rec.id == run.id then return rec, run end
+  return { live = true, id = run.id, ck = CK(), map = run.map, dun = DUN[run.dun][2], start = run.start,
+    company = (not run.left) and Company(run) or {}, bosses = run.bosses, loot = run.loot, rolls = run.rolls,
+    bossLoot = run.bossLoot }, run
+end
 local function StartRun(idx, mapID)
   local j = J(); if not j then return end
   local run = j.cur[CK()]
@@ -408,6 +440,187 @@ local function OnLoot(msg)
   if NS.JournalRefresh then NS.JournalRefresh() end
 end
 
+---------------------------------------------------------------- loot rolls
+-- Everyone's Need / Greed / Pass on each item rolled for in the run, their rolls and who won it - read from the loot
+-- messages the game puts in chat (the same ones the /loot window is built from), kept with the run in the chronicle.
+-- run.rolls = { { link = item, t = time, picks = { [name] = { "need"/"greed"/"de"/"pass", roll } }, winner = name }, ... }
+local ROLL_STRINGS = {
+  { "LOOT_ROLL_NEED", "need", "name", "item" }, { "LOOT_ROLL_GREED", "greed", "name", "item" },
+  { "LOOT_ROLL_DISENCHANT", "de", "name", "item" }, { "LOOT_ROLL_PASSED", "pass", "name", "item" },
+  { "LOOT_ROLL_PASSED_AUTO", "pass", "name", "item" }, { "LOOT_ROLL_PASSED_AUTO_FEMALE", "pass", "name", "item" },
+  { "LOOT_ROLL_NEED_SELF", "need", "item" }, { "LOOT_ROLL_GREED_SELF", "greed", "item" },
+  { "LOOT_ROLL_DISENCHANT_SELF", "de", "item" }, { "LOOT_ROLL_PASSED_SELF", "pass", "item" },
+  { "LOOT_ROLL_PASSED_SELF_AUTO", "pass", "item" },
+  { "LOOT_ROLL_ROLLED_NEED", "need", "roll", "item", "name" }, { "LOOT_ROLL_ROLLED_GREED", "greed", "roll", "item", "name" },
+  { "LOOT_ROLL_ROLLED_DE", "de", "roll", "item", "name" },
+  { "LOOT_ROLL_ROLLED_NEED_ROLE_BONUS", "need", "roll", "item", "name" },
+  { "LOOT_ROLL_WON", "won", "name", "item" }, { "LOOT_ROLL_YOU_WON", "won", "item" },
+  { "LOOT_ROLL_ALL_PASSED", "allpass", "item" },
+}
+local ROLL_PATTERNS
+local function RollPatterns()
+  ROLL_PATTERNS = {}
+  for _, spec in ipairs(ROLL_STRINGS) do
+    local f = _G[spec[1]]
+    if type(f) == "string" and f ~= "" then
+      -- each %s / %d (or %1$s, %2$d...) becomes a capture; which field each capture is comes from its argument number
+      local order, kinds, n = {}, {}, 0
+      -- (the placeholders first, marked, then everything else made literal, then the marks become captures)
+      -- (WoW Forever's client starts each of these with a link to the /loot window: "|HlootHistory:%d|h[Loot]|h: ...".
+      -- That first number is the loot window's id, not one of the message's own parts - its capture is skipped)
+      local hist = f:find("lootHistory", 1, true) ~= nil
+      local pat = f:gsub("%%(%d?)%$?([sd])", function(pos, kind)
+        n = n + 1
+        local argN = tonumber(pos) or n
+        if hist then argN = argN - 1 end           -- (0: the loot window's id)
+        order[n] = argN; kinds[n] = kind
+        return "\001"
+      end)
+      pat = pat:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+      local k = 0
+      pat = pat:gsub("\001", function() k = k + 1; return kinds[k] == "d" and "(%d+)" or "(.+)" end)
+      ROLL_PATTERNS[#ROLL_PATTERNS + 1] = { "^" .. pat .. "$", spec, order }
+    end
+  end
+end
+local function ItemKey(link) return link and (link:match("item:(%d+)") or link) end
+local rollSeen, lastOdd, hiddenN = 0, nil, 0
+local function OnRoll(msg)
+  if not ROLL_PATTERNS then RollPatterns() end
+  for _, p in ipairs(ROLL_PATTERNS) do
+    local caps = { msg:match(p[1]) }
+    if caps[1] then
+      rollSeen = rollSeen + 1
+      local spec, f = p[2], {}
+      for i, argN in ipairs(p[3]) do local field = argN > 0 and spec[2 + argN]; if field then f[field] = caps[i] end end
+      -- (kept for checking: the last few roll messages as the game wrote them, and what was read from each -
+      -- saved with the journal, so they can be looked at after a /reload)
+      local jj = J()
+      if jj then
+        jj.rollDebug = jj.rollDebug or {}
+        table.insert(jj.rollDebug, 1, { msg = (msg:gsub("|", "||")), fmt = (spec[1]), name = f.name, item = f.item and (f.item:gsub("|", "||")), roll = f.roll })
+        while #jj.rollDebug > 12 do table.remove(jj.rollDebug) end
+      end
+      if not (f.item and f.item:find("|Hitem:", 1, true)) then lastOdd = "(item not read) " .. msg; return true end
+      local run = Cur(); if not run or not DungeonHere() then lastOdd = "(not on a run) " .. msg; return true end
+      local me = (GetUnitName and GetUnitName("player", false)) or UnitName("player") or "you"
+      local name = f.name or me
+      run.rolls = run.rolls or {}
+      -- the latest roll on this item that hasn't been won yet (two of the same can drop)
+      local key, e = ItemKey(f.item), nil
+      for i = #run.rolls, 1, -1 do local r = run.rolls[i]; if ItemKey(r.link) == key and not r.winner and not r.allPass then e = r; break end end
+      if not e then e = { link = f.item, t = Now(), picks = {} }; run.rolls[#run.rolls + 1] = e end
+      local kind = spec[2]
+      if kind == "won" then e.winner = name
+      elseif kind == "allpass" then e.allPass = true
+      else
+        local pk = e.picks[name] or {}
+        if not (pk[1] and kind == "pass" and pk[1] ~= "pass") then pk[1] = kind end
+        if f.roll then pk[2] = tonumber(f.roll) end
+        e.picks[name] = pk
+      end
+      run.last = Now()
+      Sync(run)
+      if NS.JournalRefresh then NS.JournalRefresh() end
+      return true
+    end
+  end
+end
+-- The game's own loot history (what the /loot window shows), read directly - it works where the chat messages are
+-- hidden from add-ons or worded differently. WoW Forever's client lists drops per boss encounter; Classic Era's lists items.
+local histN = 0
+local function RollEntry(run, link, key)
+  run.rolls = run.rolls or {}
+  for _, r in ipairs(run.rolls) do if (key and r.key == key) or (not key and r.link == link and not r.winner) then return r end end
+  for _, r in ipairs(run.rolls) do if not r.key and r.link == link then r.key = key; return r end end
+  local e = { link = link, t = Now(), picks = {}, key = key }
+  run.rolls[#run.rolls + 1] = e
+  return e
+end
+local MODERN_STATE = { [0] = "need", [1] = "need", [2] = "greed", [3] = "greed", [5] = "pass" }   -- (4: hasn't chosen yet)
+local CLASSIC_TYPE = { [0] = "pass", [1] = "need", [2] = "greed", [3] = "de" }
+local function Safe(v) if type(issecretvalue) == "function" and issecretvalue(v) then return nil end; return v end
+local function ReadHistory()
+  local run = Cur(); if not run or not DungeonHere() then return end
+  local H = C_LootHistory
+  if not H then return end
+  local changed = false
+  if H.GetAllEncounterInfos and H.GetSortedDropsForEncounter then
+    local ok, encs = pcall(H.GetAllEncounterInfos)
+    for _, enc in ipairs(ok and encs or {}) do
+      -- (only bosses from this run: the history keeps earlier dungeons' too)
+      local st = Safe(enc.startTime)
+      if not (type(st) == "number" and st > 1e9 and st < (run.start or 0) - 60) then     -- (only when it's a clock time)
+      local ok2, drops = pcall(H.GetSortedDropsForEncounter, enc.encounterID)
+      for _, dr in ipairs(ok2 and drops or {}) do
+        local link = Safe(dr.itemHyperlink)
+        if link then
+          local e = RollEntry(run, link, "d" .. tostring(dr.lootListID or dr.dropID or link))
+          for _, ri in ipairs(dr.rollInfos or {}) do
+            local name = Safe(ri.playerName)
+            if name then
+              local kind = MODERN_STATE[Safe(ri.state) or 4]
+              if kind then e.picks[name] = { kind, Safe(ri.roll) }; changed = true end
+              if Safe(ri.isWinner) then e.winner = name end
+            end
+          end
+          if dr.winner and Safe(dr.winner.playerName) then e.winner = Safe(dr.winner.playerName) end
+          histN = histN + 1
+        end
+      end
+      end
+    end
+  elseif H.GetNumItems and H.GetItem and H.GetPlayerInfo then
+    for i = 1, (H.GetNumItems() or 0) do
+      local rollID, link, numPlayers, isDone, winnerIdx = H.GetItem(i)
+      if link and Safe(link) then
+        local e = RollEntry(run, link, "r" .. tostring(rollID))
+        for k = 1, (numPlayers or 0) do
+          local name, _, rollType, roll, isWinner = H.GetPlayerInfo(i, k)
+          if name and Safe(name) then
+            local kind = CLASSIC_TYPE[rollType or -1]
+            if kind then e.picks[name] = { kind, roll }; changed = true end
+            if isWinner or k == winnerIdx then e.winner = name end
+          end
+        end
+        histN = histN + 1
+      end
+    end
+  end
+  if changed then run.last = Now(); Sync(run); if NS.JournalRefresh then NS.JournalRefresh() end end
+end
+NS.ReadLootHistory = ReadHistory
+do
+  local hf = CreateFrame("Frame")
+  for _, e in ipairs({ "LOOT_HISTORY_FULL_UPDATE", "LOOT_HISTORY_ROLL_CHANGED", "LOOT_HISTORY_ROLL_COMPLETE",
+    "LOOT_HISTORY_UPDATE_DROP", "LOOT_HISTORY_UPDATE_ENCOUNTER", "LOOT_ROLLS_COMPLETE", "START_LOOT_ROLL" }) do pcall(hf.RegisterEvent, hf, e) end
+  local queued
+  hf:SetScript("OnEvent", function()
+    if queued then return end
+    queued = true
+    C_Timer.After(0.5, function() queued = nil; pcall(ReadHistory) end)
+  end)
+end
+-- /dj rolls: this run's rolls in chat (they go into the chronicle with the run once its last boss falls)
+function NS.ShowRolls()
+  local run = Cur()
+  local rolls = run and run.rolls or {}
+  pcall(ReadHistory)
+  local H = C_LootHistory
+  Say(("%d loot roll message%s read this session%s; the game's loot history: %s (%d item reads)."):format(rollSeen, rollSeen == 1 and "" or "s",
+    hiddenN > 0 and (", " .. hiddenN .. " hidden by the game") or "",
+    (H and H.GetAllEncounterInfos and "by encounter") or (H and H.GetNumItems and "by item") or "not available", histN))
+  if #rolls == 0 then Say(run and "no rolls in this run yet." or "not in a dungeon run.") end
+  for _, e in ipairs(rolls) do
+    local parts = {}
+    for name, pk in pairs(e.picks or {}) do parts[#parts + 1] = name .. " " .. (pk[1] or "?") .. (pk[2] and (" " .. pk[2]) or "") end
+    table.sort(parts)
+    print("  " .. e.link .. "  " .. (e.winner and ("won by " .. e.winner) or e.allPass and "all passed" or "rolling") .. (#parts > 0 and (" - " .. table.concat(parts, ", ")) or ""))
+  end
+  if lastOdd then print("  last loot message not understood: " .. lastOdd) end
+end
+NS.RollPatternsFor = function() if not ROLL_PATTERNS then RollPatterns() end; return ROLL_PATTERNS end
+
 local ev = CreateFrame("Frame")
 -- the modern game client (WoW Forever) doesn't let add-ons read the combat log; boss kills there come from ENCOUNTER_END
 local NO_COMBAT_LOG = type(issecretvalue) == "function"
@@ -418,7 +631,7 @@ end
 ev:SetScript("OnEvent", function(_, event, a1, ...)
   if not J() then return end
   -- (WoW Forever can hide chat text from add-ons in some places: skip those messages)
-  if type(issecretvalue) == "function" and issecretvalue(a1) then return end
+  if type(issecretvalue) == "function" and issecretvalue(a1) then if event == "CHAT_MSG_LOOT" then hiddenN = hiddenN + 1 end; return end
   if event == "COMBAT_LOG_EVENT_UNFILTERED" then
     local _, sub, _, _, _, _, _, destGUID, destName = CombatLogGetCurrentEventInfo()
     if sub == "UNIT_DIED" and destName and destGUID and not destGUID:find("^Player") then
@@ -448,7 +661,13 @@ ev:SetScript("OnEvent", function(_, event, a1, ...)
     end
     return
   end
-  if event == "CHAT_MSG_LOOT" then if a1 then OnLoot(a1) end; return end
+  if event == "CHAT_MSG_LOOT" then
+    if a1 and not OnRoll(a1) then
+      OnLoot(a1)
+      if not a1:find("receive", 1, true) then lastOdd = a1 end
+    end
+    return
+  end
   if event == "CHAT_MSG_SYSTEM" then
     -- "<instance> has been reset." - the next visit is a fresh run
     local f = _G.INSTANCE_RESET_SUCCESS
@@ -1215,14 +1434,20 @@ local function RenderRunList(d, runs)
   for _, r in ipairs(lootRows) do r:Hide() end
   Dt.back:Hide()
   Dt.title:SetText("The runs")
-  Dt.sub:SetText(#runs > 0 and "Click a run to read it in full" or "")
+  -- the run you're on right now (not in the chronicle yet), at the top
+  local live = NS.LiveRec and NS.LiveRec()
+  local list = runs
+  if live and live.live and live.dun == d[2] then
+    list = { live }; for _, r in ipairs(runs) do list[#list + 1] = r end
+  end
+  Dt.sub:SetText(#list > 0 and "Click a run to read it in full" or "")
   local y = 0
-  for i, rec in ipairs(runs) do
+  for i, rec in ipairs(list) do
     local r = RunRow(i)
     r.rec = rec
     r:ClearAllPoints(); r:SetPoint("TOPLEFT", 0, -y)
-    r.when:SetText(When(rec.done or rec.start, "%b %d, %Y  -  %I:%M %p"))
-    r.num:SetText("#" .. (#runs - i + 1))
+    r.when:SetText(rec.live and ("|cff1a6a1aThis run - in progress|r  (since " .. When(rec.start, "%I:%M %p") .. ")") or When(rec.done or rec.start, "%b %d, %Y  -  %I:%M %p"))
+    r.num:SetText(rec.live and "now" or ("#" .. (#runs - (i - (#list - #runs)) + 1)))
     local who = (J().allChars and rec.ck) and (rec.ck:match("%.(.+)$") .. "  -  ") or ""
     local nl = #(rec.loot or {})
     r.info:SetText(("%s%d in the company  -  %d boss%s  -  %d spoil%s%s"):format(who, #(rec.company or {}),
@@ -1232,8 +1457,8 @@ local function RenderRunList(d, runs)
     r:Show()
     y = y + 40
   end
-  for i = #runs + 1, #runRows do runRows[i]:Hide() end
-  Dt.empty:SetShown(#runs == 0); Dt.empty:SetText("No runs yet.")
+  for i = #list + 1, #runRows do runRows[i]:Hide() end
+  Dt.empty:SetShown(#list == 0); Dt.empty:SetText("No runs yet.")
   Dt.list:SetHeight(math.max(1, y))
   Dt.sf:SetVerticalScroll(0); Dt.sf.Update()
 end
@@ -1255,11 +1480,11 @@ local function RenderRun(d)
     return
   end
   Dt.empty:Hide()
-  Dt.title:SetText(When(rec.done or rec.start, "%A, %B %d, %Y"))
+  Dt.title:SetText(rec.live and "This run - in progress" or When(rec.done or rec.start, "%A, %B %d, %Y"))
   local sub = {}
   if rec.start then sub[#sub + 1] = "Entered " .. When(rec.start, "%I:%M %p") end
   if rec.done then sub[#sub + 1] = (rec.finals and rec.finals[1] or "the final boss") .. " fell at " .. When(rec.done, "%I:%M %p") end
-  local dur = Dur(rec.start, rec.done)
+  local dur = Dur(rec.start, rec.done or (rec.live and time()) or nil)
   Dt.sub:SetText(table.concat(sub, "  -  ") .. (dur ~= "" and ("  (" .. dur .. ")") or ""))
   local y, hi, ti = 4, 0, 0
   local function Head(text)
@@ -1310,6 +1535,52 @@ local function RenderRun(d)
     y = y + 20
   end
   for i = #loot + 1, #lootRows do lootRows[i]:Hide() end
+  -- what each boss dropped, whoever it went to
+  local bl = rec.bossLoot or {}
+  if #bl > 0 then
+    Head("Boss loot")
+    local order, by = {}, {}
+    for _, e in ipairs(bl) do
+      if not by[e[1]] then by[e[1]] = {}; order[#order + 1] = e[1] end
+      table.insert(by[e[1]], e[2])
+    end
+    -- (who won it, from the rolls)
+    local wonBy = {}
+    for _, e in ipairs(rec.rolls or {}) do if e.winner then wonBy[e.link] = e.winner end end
+    for _, b in ipairs(order) do
+      local items = {}
+      for _, link in ipairs(by[b]) do items[#items + 1] = link .. (wonBy[link] and (" (" .. wonBy[link] .. ")") or "") end
+      Text(b .. ":  " .. table.concat(items, ", "))
+    end
+  end
+  -- everyone's rolls: each item, who won it, and who picked Need, Greed or Pass
+  local rolls = rec.rolls or {}
+  if #rolls > 0 then
+    Head("Loot rolls")
+    local LABEL = { need = "|cff1a8a1aNeed|r", greed = "|cffb08000Greed|r", de = "|cff8040c0Disenchant|r", pass = "|cff888888Pass|r" }
+    for _, e in ipairs(rolls) do
+      local wonBy = e.winner and e.picks[e.winner]
+      local head = e.link .. "  " .. (e.winner and ("won by " .. e.winner .. (wonBy and wonBy[2] and (" (" .. (wonBy[1] == "need" and "Need" or wonBy[1] == "de" and "Disenchant" or "Greed") .. " " .. wonBy[2] .. ")") or ""))
+        or (e.allPass and "everyone passed") or "still rolling")
+      Text(head)
+      local groups = { need = {}, greed = {}, de = {}, pass = {} }
+      for name, pk in pairs(e.picks or {}) do
+        local g = groups[pk[1] or "pass"] or groups.pass
+        g[#g + 1] = { name, pk[2] }
+      end
+      local parts = {}
+      for _, k in ipairs({ "need", "greed", "de", "pass" }) do
+        local g = groups[k]
+        if #g > 0 then
+          table.sort(g, function(a, b) if (a[2] or -1) ~= (b[2] or -1) then return (a[2] or -1) > (b[2] or -1) end return a[1] < b[1] end)
+          local names = {}
+          for _, x in ipairs(g) do names[#names + 1] = x[1] .. (x[2] and (" " .. x[2]) or "") end
+          parts[#parts + 1] = LABEL[k] .. ": " .. table.concat(names, ", ")
+        end
+      end
+      if #parts > 0 then Text("    " .. table.concat(parts, "   "), B.INK_SOFT) end
+    end
+  end
   Dt.list:SetHeight(math.max(1, y + 8))
   Dt.sf:SetVerticalScroll(0); Dt.sf.Update()
 end
@@ -1810,6 +2081,11 @@ function NS.RenderJournal()
     local runs = RenderChronicle(d)
     local found = false
     for _, r in ipairs(runs) do if r == selRun then found = true end end
+    -- (the run in progress: rebuilt each time, so it shows the latest)
+    if selRun and selRun.live then
+      local live = NS.LiveRec and NS.LiveRec()
+      if live and live.dun == d[2] then selRun = live; found = true end
+    end
     if not found then selRun = nil end
     if selRun then RenderRun(d) else RenderRunList(d, runs) end
   elseif three then
@@ -1835,6 +2111,16 @@ function NS.JournalOpenTo(idx)
   local QB = _G.PintsDungeonJournal
   if QB and QB.OpenBook then QB.OpenBook("journal") end
   jIdx, jPage, selRun = idx, 1, nil
+  if NS.RenderJournal then NS.RenderJournal() end
+end
+-- /dj run: the journal open at the run you're on
+function NS.JournalOpenRun()
+  local live = NS.LiveRec and NS.LiveRec()
+  local QB = _G.PintsDungeonJournal
+  if not live then Say("you're not on a dungeon run right now."); return end
+  if QB and QB.OpenBook then QB.OpenBook("journal") end
+  for i, d in ipairs(DUN) do if d[2] == live.dun then jIdx = i end end
+  jPage, selRun = 2, live
   if NS.RenderJournal then NS.RenderJournal() end
 end
 -- open straight to a dungeon (used by /qb journal while inside one)

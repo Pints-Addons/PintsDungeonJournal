@@ -2264,6 +2264,8 @@ SLASH_PINTSDJOURNAL2 = "/journal"
 SLASH_PINTSDJOURNAL3 = "/pdj"
 SlashCmdList.PINTSDJOURNAL = function(msg)
   msg = (msg or ""):lower()
+  if msg == "rolls" then if NS.ShowRolls then NS.ShowRolls() end; return end
+  if msg == "run" or msg == "now" then if NS.JournalOpenRun then NS.JournalOpenRun() end; return end
   if msg == "save" or msg == "saverun" then if NS.SaveRun then NS.SaveRun() end; return end
   QB.OpenBook("journal")
 end

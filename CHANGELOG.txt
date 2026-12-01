@@ -1,5 +1,15 @@
 Pint's Dungeon Journal - Changelog
 
+v1.1.16
+- Loot rolls: every item rolled for in a dungeon run is kept with the run in the chronicle - who won it and with what roll,
+  and who picked Need, Greed, Disenchant or Pass (highest roll first). Open a run in the chronicle to see them under
+  Loot rolls, below your spoils. The run is written into the chronicle when its last boss falls (or with /dj save); until
+  then /dj rolls lists this run's rolls in chat.
+- This run, in progress: the chronicle of the dungeon you're in has the run you're on at the top, before its last boss
+  falls - the company, bosses slain so far, your spoils, the boss loot, and every roll. /dj run opens the journal
+  straight to it.
+- Boss loot: what each boss dropped in the run (green or better), and who won it, shown with the run.
+
 v1.1.15
 - WoW Forever: Hall of Thanes (the High Seat, Ironforge) and Alcaz Prison (Alcaz Island, Dustwallow Marsh) get their
   icons on the map. On a continent map, the entrances the game itself knows for each zone show too. Blackmaw Hold,
