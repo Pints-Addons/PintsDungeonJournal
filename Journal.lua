@@ -19,7 +19,7 @@ local JD = PintsJournalData
 local DUN = JD and JD.dungeons or {}
 -- WoW Forever: raids that haven't opened there stay out of sight (the book's dungeon menu can show them); add a raid here once
 -- it opens on Forever
-local FOREVER_OPEN = {}
+local FOREVER_OPEN = { ["Onyxia's Lair"] = true }   -- (opened 9 December 2026)
 local function Hidden(d)
   if type(issecretvalue) ~= "function" or d[6] ~= 1 or FOREVER_OPEN[d[2]] then return false end
   local x = db(); return not (x and x.showUnconfirmed)

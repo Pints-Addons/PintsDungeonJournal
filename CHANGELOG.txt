@@ -1,5 +1,9 @@
 Pint's Dungeon Journal - Changelog
 
+v1.1.17
+- WoW Forever: Onyxia's Lair is open (9 December) - it shows in the journal again, with its Classic loot until Wowhead
+  has Forever's raid drops (its Forever list so far is only her pre-release drops).
+
 v1.1.16
 - Loot rolls: every item rolled for in a dungeon run is kept with the run in the chronicle - who won it and with what roll,
   and who picked Need, Greed, Disenchant or Pass (highest roll first). Open a run in the chronicle to see them under
